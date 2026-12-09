@@ -1,134 +1,903 @@
-import 'package:audio_service/audio_service.dart';
+import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:http/http.dart' as http;
+import 'package:just_audio/just_audio.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-import 'screens/artists_screen.dart';
-import 'screens/profile_screen.dart';
-import 'screens/search_screen.dart';
-import 'screens/tracks_screen.dart';
-import 'services/audio_player_service.dart';
-import 'services/supabase_api_service.dart';
-import 'widgets/mini_player.dart';
+const String kSupabaseUrl = 'https://sfykecfaynskpjaxcood.supabase.co';
+const String kSupabaseKey = 'sb_publishable_9mjKtk7or1jU_iLiW7Nj-g_bibg33pB';
+const String kDefaultBackendUrl = 'https://cloud-music-app.onrender.com';
 
-late CloudAudioHandler globalAudioHandler;
-
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-
-  await Supabase.initialize(
-    url: SupabaseApiService.supabaseUrl,
-    anonKey: SupabaseApiService.supabaseAnonKey,
-  );
-
-  globalAudioHandler = await AudioService.init(
-    builder: () => CloudAudioHandler(),
-    config: const AudioServiceConfig(
-      androidNotificationChannelId: 'com.cloudmusic.player.channel.audio',
-      androidNotificationChannelName: 'Облачный плеер',
-      androidNotificationOngoing: true,
-      androidStopForegroundOnPause: true,
-    ),
-  );
-
-  final apiService = SupabaseApiService();
-  await apiService.init();
-
-  runApp(CloudMusicApp(apiService: apiService));
+void main() {
+  runApp(const CloudMusicApp());
 }
 
 class CloudMusicApp extends StatelessWidget {
-  final SupabaseApiService apiService;
-
-  const CloudMusicApp({super.key, required this.apiService});
+  const CloudMusicApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final baseDark = ThemeData.dark(useMaterial3: true);
-
     return MaterialApp(
       title: 'Cloud Music',
       debugShowCheckedModeBanner: false,
-      theme: baseDark.copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0A0A0F),
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0E1117),
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFF1ED760),
-          secondary: Color(0xFF00BFA5),
-          surface: Color(0xFF13151F),
+          secondary: Color(0xFF1ED760),
+          surface: Color(0xFF161B22),
         ),
-        textTheme: GoogleFonts.interTextTheme(baseDark.textTheme),
       ),
-      home: MainNavigationShell(apiService: apiService),
+      home: const MainScreen(),
     );
   }
 }
 
-class MainNavigationShell extends StatefulWidget {
-  final SupabaseApiService apiService;
+class CloudTrack {
+  final String id;
+  final String title;
+  final String artist;
+  final int durationSec;
+  final String storagePath;
+  final String audioUrl;
 
-  const MainNavigationShell({super.key, required this.apiService});
+  CloudTrack({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.durationSec,
+    required this.storagePath,
+    required this.audioUrl,
+  });
 
-  @override
-  State<MainNavigationShell> createState() => _MainNavigationShellState();
+  factory CloudTrack.fromJson(Map<String, dynamic> json) {
+    return CloudTrack(
+      id: (json['id'] ?? '').toString(),
+      title: (json['title'] ?? 'Без названия').toString(),
+      artist: (json['artist'] ?? 'Неизвестный исполнитель').toString(),
+      durationSec: (json['duration_sec'] ?? 0) as int,
+      storagePath: (json['storage_path'] ?? '').toString(),
+      audioUrl: (json['audio_url'] ?? '').toString(),
+    );
+  }
 }
 
-class _MainNavigationShellState extends State<MainNavigationShell> {
-  int _currentIndex = 0;
+class SearchItem {
+  final String videoId;
+  final String title;
+  final String artist;
+  final int durationSec;
+  final String webpageUrl;
+
+  SearchItem({
+    required this.videoId,
+    required this.title,
+    required this.artist,
+    required this.durationSec,
+    required this.webpageUrl,
+  });
+
+  factory SearchItem.fromJson(Map<String, dynamic> json) {
+    return SearchItem(
+      videoId: (json['video_id'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      artist: (json['artist'] ?? '').toString(),
+      durationSec: (json['duration_sec'] ?? 0) as int,
+      webpageUrl: (json['webpage_url'] ?? '').toString(),
+    );
+  }
+}
+
+class MainScreen extends StatefulWidget {
+  const MainScreen({super.key});
+
+  @override
+  State<MainScreen> createState() => _MainScreenState();
+}
+
+class _MainScreenState extends State<MainScreen> {
+  int _tabIndex = 0;
+  final AudioPlayer _player = AudioPlayer();
+
+  List<CloudTrack> _tracks = [];
+  bool _loadingTracks = false;
+  int _currentTrackIndex = -1;
+  bool _isPlaying = false;
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+
+  final TextEditingController _searchController = TextEditingController();
+  List<SearchItem> _searchResults = [];
+  bool _searching = false;
+  final Set<String> _addingIds = {};
+
+  final TextEditingController _backendUrlController = TextEditingController();
+  String _backendUrl = kDefaultBackendUrl;
+
+  Map<String, String> get _sbHeaders => {
+        'apikey': kSupabaseKey,
+        'Authorization': 'Bearer $kSupabaseKey',
+        'Content-Type': 'application/json',
+      };
+
+  @override
+  void initState() {
+    super.initState();
+    _initApp();
+    _player.playerStateStream.listen((state) {
+      if (!mounted) return;
+      setState(() {
+        _isPlaying = state.playing;
+      });
+      if (state.processingState == ProcessingState.completed) {
+        _playNext();
+      }
+    });
+    _player.positionStream.listen((pos) {
+      if (!mounted) return;
+      setState(() => _position = pos);
+    });
+    _player.durationStream.listen((dur) {
+      if (!mounted) return;
+      setState(() => _duration = dur ?? Duration.zero);
+    });
+  }
+
+  Future<void> _initApp() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedUrl = prefs.getString('backend_url');
+    if (savedUrl != null && savedUrl.trim().isNotEmpty && !savedUrl.contains('[')) {
+      _backendUrl = savedUrl.trim().replaceAll(RegExp(r'/$'), '');
+    }
+    _backendUrlController.text = _backendUrl;
+    await _fetchTracks();
+  }
+
+  @override
+  void dispose() {
+    _player.dispose();
+    _searchController.dispose();
+    _backendUrlController.dispose();
+    super.dispose();
+  }
+
+  void _showSnack(String msg, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg, style: const TextStyle(color: Colors.white)),
+        backgroundColor: isError ? const Color(0xFFE5534B) : const Color(0xFF1ED760),
+        duration: Duration(seconds: isError ? 5 : 3),
+      ),
+    );
+  }
+
+  String _formatSec(int sec) {
+    final m = (sec ~/ 60).toString().padLeft(2, '0');
+    final s = (sec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  String _formatDur(Duration d) {
+    final m = d.inMinutes.toString().padLeft(2, '0');
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  bool _isTrackInCloud(SearchItem item) {
+    final targetTitle = item.title.trim().toLowerCase();
+    final targetArtist = item.artist.trim().toLowerCase();
+    return _tracks.any((t) =>
+        t.title.trim().toLowerCase() == targetTitle &&
+        t.artist.trim().toLowerCase() == targetArtist);
+  }
+
+  Future<void> _fetchTracks() async {
+    setState(() => _loadingTracks = true);
+    try {
+      final uri = Uri.parse('$kSupabaseUrl/rest/v1/tracks?select=*&order=created_at.desc');
+      final res = await http.get(uri, headers: _sbHeaders);
+      if (res.statusCode == 200) {
+        final List data = jsonDecode(res.body);
+        setState(() {
+          _tracks = data.map((e) => CloudTrack.fromJson(e)).toList();
+        });
+      } else {
+        _showSnack('Ошибка загрузки медиатеки: ${res.statusCode}', isError: true);
+      }
+    } catch (e) {
+      _showSnack('Ошибка сети: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _loadingTracks = false);
+    }
+  }
+
+  Future<void> _playIndex(int index) async {
+    if (index < 0 || index >= _tracks.length) return;
+    setState(() => _currentTrackIndex = index);
+    try {
+      await _player.setUrl(_tracks[index].audioUrl);
+      await _player.play();
+    } catch (e) {
+      _showSnack('Ошибка воспроизведения: $e', isError: true);
+    }
+  }
+
+  Future<void> _togglePlay() async {
+    if (_tracks.isEmpty) return;
+    if (_currentTrackIndex == -1) {
+      await _playIndex(0);
+      return;
+    }
+    if (_isPlaying) {
+      await _player.pause();
+    } else {
+      await _player.play();
+    }
+  }
+
+  Future<void> _playNext() async {
+    if (_tracks.isEmpty) return;
+    final next = (_currentTrackIndex + 1) % _tracks.length;
+    await _playIndex(next);
+  }
+
+  Future<void> _playPrev() async {
+    if (_tracks.isEmpty) return;
+    final prev = (_currentTrackIndex - 1 + _tracks.length) % _tracks.length;
+    await _playIndex(prev);
+  }
+
+  Future<void> _deleteTrack(CloudTrack track) async {
+    try {
+      if (track.storagePath.isNotEmpty) {
+        await http.delete(
+          Uri.parse('$kSupabaseUrl/storage/v1/object/music/${track.storagePath}'),
+          headers: _sbHeaders,
+        );
+      }
+      final res = await http.delete(
+        Uri.parse('$kSupabaseUrl/rest/v1/tracks?id=eq.${track.id}'),
+        headers: _sbHeaders,
+      );
+      if (res.statusCode == 200 || res.statusCode == 204) {
+        if (_currentTrackIndex >= 0 &&
+            _currentTrackIndex < _tracks.length &&
+            _tracks[_currentTrackIndex].id == track.id) {
+          await _player.stop();
+          _currentTrackIndex = -1;
+        }
+        await _fetchTracks();
+        _showSnack('Удалено: ${track.title}');
+      }
+    } catch (e) {
+      _showSnack('Ошибка удаления: $e', isError: true);
+    }
+  }
+
+  Future<void> _searchCloud() async {
+    final q = _searchController.text.trim();
+    if (q.length < 2) return;
+    FocusScope.of(context).unfocus();
+    setState(() => _searching = true);
+    try {
+      final uri = Uri.parse('$_backendUrl/search?q=${Uri.encodeQueryComponent(q)}');
+      final res = await http.get(uri).timeout(const Duration(seconds: 45));
+      if (res.statusCode == 200) {
+        final List data = jsonDecode(res.body);
+        setState(() {
+          _searchResults = data.map((e) => SearchItem.fromJson(e)).toList();
+        });
+      } else {
+        final err = jsonDecode(res.body);
+        _showSnack(err['detail']?.toString() ?? 'Ошибка поиска', isError: true);
+      }
+    } catch (e) {
+      _showSnack('$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  Future<void> _addTrack(SearchItem item) async {
+    if (_addingIds.contains(item.videoId)) return;
+    setState(() => _addingIds.add(item.videoId));
+    try {
+      final uri = Uri.parse('$_backendUrl/add-track');
+      final res = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'video_id': item.videoId,
+              'title': item.title,
+              'artist': item.artist,
+              'duration_sec': item.durationSec,
+              'webpage_url': item.webpageUrl,
+            }),
+          )
+          .timeout(const Duration(seconds: 90));
+
+      if (res.statusCode == 200) {
+        await _fetchTracks();
+        _showSnack('Сжато в Opus и добавлено: ${item.title}');
+      } else {
+        String detail = res.body;
+        try {
+          final parsed = jsonDecode(res.body);
+          detail = parsed['detail']?.toString() ?? res.body;
+        } catch (_) {}
+        _showSnack(detail, isError: true);
+      }
+    } catch (e) {
+      _showSnack('$e', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _addingIds.remove(item.videoId));
+      }
+    }
+  }
+
+  Widget _buildTracksTab() {
+    return RefreshIndicator(
+      onRefresh: _fetchTracks,
+      color: const Color(0xFF1ED760),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 120),
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Моя медиатека',
+                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${_tracks.length} из 150 треков в облаке',
+                    style: const TextStyle(color: Color(0xFF1ED760), fontSize: 13),
+                  ),
+                ],
+              ),
+              if (_tracks.isNotEmpty)
+                ElevatedButton.icon(
+                  onPressed: () => _playIndex(0),
+                  icon: const Icon(Icons.play_arrow, color: Colors.black),
+                  label: const Text(
+                    'Слушать всё',
+                    style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1ED760),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          if (_loadingTracks)
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.all(40),
+                child: CircularProgressIndicator(color: Color(0xFF1ED760)),
+              ),
+            )
+          else if (_tracks.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 100),
+              child: Column(
+                children: [
+                  Icon(Icons.cloud_outlined, size: 64, color: Colors.white38),
+                  SizedBox(height: 16),
+                  Text(
+                    'Медиатека пока пуста',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                  ),
+                  SizedBox(height: 8),
+                  Text(
+                    'Перейдите во вкладку «Поиск», чтобы добавить треки',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white54),
+                  ),
+                ],
+              ),
+            )
+          else
+            ...List.generate(_tracks.length, (i) {
+              final t = _tracks[i];
+              final isCurrent = i == _currentTrackIndex;
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: isCurrent ? const Color(0xFF1B2B22) : const Color(0xFF161B22),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isCurrent ? const Color(0xFF1ED760) : Colors.transparent,
+                  ),
+                ),
+                child: ListTile(
+                  onTap: () => _playIndex(i),
+                  leading: Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF21262D),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(
+                      isCurrent && _isPlaying ? Icons.graphic_eq : Icons.music_note,
+                      color: isCurrent ? const Color(0xFF1ED760) : Colors.white70,
+                    ),
+                  ),
+                  title: Text(
+                    t.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: isCurrent ? const Color(0xFF1ED760) : Colors.white,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${t.artist}  •  ${_formatSec(t.durationSec)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white54, fontSize: 12),
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline, color: Colors.white54),
+                    onPressed: () => _deleteTrack(t),
+                  ),
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSearchTab() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Поиск в облако',
+            style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _searchController,
+                  onSubmitted: (_) => _searchCloud(),
+                  decoration: InputDecoration(
+                    hintText: 'Название трека или автор...',
+                    prefixIcon: const Icon(Icons.search, color: Colors.white54),
+                    filled: true,
+                    fillColor: const Color(0xFF161B22),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                height: 52,
+                child: ElevatedButton(
+                  onPressed: _searching ? null : _searchCloud,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1ED760),
+                    foregroundColor: Colors.black,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  child: const Text('Найти', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Expanded(
+            child: _searching
+                ? const Center(child: CircularProgressIndicator(color: Color(0xFF1ED760)))
+                : _searchResults.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'Найдите любимую песню и сохраните её\nв Supabase в формате Opus 64 кбит/с',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.white54),
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.only(bottom: 120),
+                        itemCount: _searchResults.length,
+                        itemBuilder: (context, i) {
+                          final item = _searchResults[i];
+                          final isAdding = _addingIds.contains(item.videoId);
+                          final inCloud = _isTrackInCloud(item);
+
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF161B22),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 15,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '${item.artist}  •  ${_formatSec(item.durationSec)}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(color: Colors.white54, fontSize: 12),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                if (inCloud)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF1B2B22),
+                                      borderRadius: BorderRadius.circular(20),
+                                    ),
+                                    child: const Row(
+                                      children: [
+                                        Icon(Icons.check, size: 16, color: Color(0xFF1ED760)),
+                                        SizedBox(width: 4),
+                                        Text(
+                                          'В облаке',
+                                          style: TextStyle(
+                                            color: Color(0xFF1ED760),
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                else
+                                  ElevatedButton(
+                                    onPressed: isAdding ? null : () => _addTrack(item),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: const Color(0xFF21262D),
+                                      foregroundColor: const Color(0xFF1ED760),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                    ),
+                                    child: isAdding
+                                        ? const SizedBox(
+                                            width: 16,
+                                            height: 16,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Color(0xFF1ED760),
+                                            ),
+                                          )
+                                        : const Text('Добавить'),
+                                  ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildArtistsTab() {
+    final Map<String, List<CloudTrack>> grouped = {};
+    for (final t in _tracks) {
+      grouped.putIfAbsent(t.artist, () => []).add(t);
+    }
+    final artists = grouped.keys.toList()..sort();
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 120),
+      children: [
+        const Text(
+          'Авторы',
+          style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 16),
+        if (artists.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 100),
+            child: Center(
+              child: Text('Нет сохранённых исполнителей', style: TextStyle(color: Colors.white54)),
+            ),
+          )
+        else
+          ...artists.map((artist) {
+            final list = grouped[artist]!;
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF161B22),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: ExpansionTile(
+                leading: CircleAvatar(
+                  backgroundColor: const Color(0xFF21262D),
+                  child: Text(
+                    artist.isNotEmpty ? artist[0].toUpperCase() : '?',
+                    style: const TextStyle(color: Color(0xFF1ED760), fontWeight: FontWeight.bold),
+                  ),
+                ),
+                title: Text(artist, style: const TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: Text('Треков: ${list.length}', style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                children: list.map((t) {
+                  final idx = _tracks.indexOf(t);
+                  return ListTile(
+                    onTap: () => _playIndex(idx),
+                    leading: const Icon(Icons.play_circle_outline, color: Color(0xFF1ED760)),
+                    title: Text(t.title),
+                    trailing: Text(_formatSec(t.durationSec), style: const TextStyle(color: Colors.white54)),
+                  );
+                }).toList(),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  Widget _buildProfileTab() {
+    final totalSec = _tracks.fold<int>(0, (sum, t) => sum + t.durationSec);
+    final totalMin = (totalSec / 60).round();
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 120),
+      children: [
+        const Text(
+          'Профиль',
+          style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 20),
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: const Color(0xFF161B22),
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Облачная медиатека', style: TextStyle(color: Colors.white54)),
+              const SizedBox(height: 8),
+              Text(
+                '${_tracks.length} / 150 песен',
+                style: const TextStyle(
+                  fontSize: 26,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF1ED760),
+                ),
+              ),
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: LinearProgressIndicator(
+                  value: (_tracks.length / 150).clamp(0.0, 1.0),
+                  minHeight: 8,
+                  backgroundColor: const Color(0xFF21262D),
+                  color: const Color(0xFF1ED760),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Общая длительность: ~$totalMin мин  •  Кодек: Opus 64 кбит/с',
+                style: const TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: const Color(0xFF161B22),
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Адрес Python-сервера (FastAPI)',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _backendUrlController,
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: const Color(0xFF0E1117),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: () async {
+                    final raw = _backendUrlController.text.trim();
+                    final clean = raw.replaceAll(RegExp(r'/$'), '');
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setString('backend_url', clean);
+                    setState(() => _backendUrl = clean);
+                    _showSnack('URL сервера сохранён');
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1ED760),
+                    foregroundColor: Colors.black,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: const Text('Сохранить URL сервера', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMiniPlayer() {
+    if (_currentTrackIndex < 0 || _currentTrackIndex >= _tracks.length) {
+      return const SizedBox.shrink();
+    }
+    final track = _tracks[_currentTrackIndex];
+    final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds.toDouble() : 1.0;
+    final curMs = _position.inMilliseconds.clamp(0, _duration.inMilliseconds).toDouble();
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+      padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1C232D),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                    ),
+                    Text(
+                      '${track.artist}  •  ${_formatDur(_position)} / ${_formatDur(_duration)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white60, fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.skip_previous_rounded),
+                onPressed: _playPrev,
+              ),
+              IconButton(
+                icon: Icon(
+                  _isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
+                  size: 36,
+                  color: const Color(0xFF1ED760),
+                ),
+                onPressed: _togglePlay,
+              ),
+              IconButton(
+                icon: const Icon(Icons.skip_next_rounded),
+                onPressed: _playNext,
+              ),
+            ],
+          ),
+          SizedBox(
+            height: 16,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+                overlayShape: SliderComponentShape.noOverlay,
+              ),
+              child: Slider(
+                value: curMs,
+                max: maxMs,
+                activeColor: const Color(0xFF1ED760),
+                inactiveColor: Colors.white24,
+                onChanged: (v) => _player.seek(Duration(milliseconds: v.toInt())),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final screens = [
-      TracksScreen(apiService: widget.apiService, audioHandler: globalAudioHandler),
-      SearchScreen(apiService: widget.apiService),
-      ArtistsScreen(apiService: widget.apiService, audioHandler: globalAudioHandler),
-      ProfileScreen(apiService: widget.apiService),
+    final pages = [
+      _buildTracksTab(),
+      _buildSearchTab(),
+      _buildArtistsTab(),
+      _buildProfileTab(),
     ];
 
     return Scaffold(
-      body: IndexedStack(
-        index: _currentIndex,
-        children: screens,
+      body: SafeArea(
+        child: Stack(
+          children: [
+            pages[_tabIndex],
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: _buildMiniPlayer(),
+            ),
+          ],
+        ),
       ),
-      bottomNavigationBar: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          MiniPlayer(audioHandler: globalAudioHandler),
-          Container(
-            decoration: BoxDecoration(
-              color: const Color(0xFF0E1017),
-              border: Border(
-                top: BorderSide(color: Colors.white.withValues(alpha: 0.06)),
-              ),
-            ),
-            child: NavigationBar(
-              height: 68,
-              backgroundColor: Colors.transparent,
-              indicatorColor: const Color(0xFF1ED760).withValues(alpha: 0.18),
-              selectedIndex: _currentIndex,
-              onDestinationSelected: (idx) => setState(() => _currentIndex = idx),
-              destinations: const [
-                NavigationDestination(
-                  icon: Icon(Icons.library_music_outlined, color: Colors.white60),
-                  selectedIcon: Icon(Icons.library_music_rounded, color: Color(0xFF1ED760)),
-                  label: 'Песни',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.search_rounded, color: Colors.white60),
-                  selectedIcon: Icon(Icons.search_rounded, color: Color(0xFF1ED760)),
-                  label: 'Поиск',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.people_outline_rounded, color: Colors.white60),
-                  selectedIcon: Icon(Icons.people_rounded, color: Color(0xFF1ED760)),
-                  label: 'Авторы',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.person_outline_rounded, color: Colors.white60),
-                  selectedIcon: Icon(Icons.person_rounded, color: Color(0xFF1ED760)),
-                  label: 'Профиль',
-                ),
-              ],
-            ),
+      bottomNavigationBar: NavigationBar(
+        backgroundColor: const Color(0xFF0E1117),
+        indicatorColor: const Color(0xFF1B2B22),
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.library_music_outlined),
+            selectedIcon: Icon(Icons.library_music, color: Color(0xFF1ED760)),
+            label: 'Песни',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.search_outlined),
+            selectedIcon: Icon(Icons.search, color: Color(0xFF1ED760)),
+            label: 'Поиск',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.people_outline),
+            selectedIcon: Icon(Icons.people, color: Color(0xFF1ED760)),
+            label: 'Авторы',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.person_outline),
+            selectedIcon: Icon(Icons.person, color: Color(0xFF1ED760)),
+            label: 'Профиль',
           ),
         ],
       ),
