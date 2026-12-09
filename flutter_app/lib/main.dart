@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
@@ -29,6 +31,86 @@ class CloudMusicApp extends StatelessWidget {
         ),
       ),
       home: const MainScreen(),
+    );
+  }
+}
+
+class PlayingEqualizer extends StatefulWidget {
+  final bool isPlaying;
+  final Color color;
+
+  const PlayingEqualizer({
+    super.key,
+    required this.isPlaying,
+    this.color = const Color(0xFF1ED760),
+  });
+
+  @override
+  State<PlayingEqualizer> createState() => _PlayingEqualizerState();
+}
+
+class _PlayingEqualizerState extends State<PlayingEqualizer> {
+  final Random _rng = Random();
+  Timer? _timer;
+  List<double> _bars = [0.35, 0.75, 1.0, 0.6, 0.4];
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant PlayingEqualizer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isPlaying != widget.isPlaying) {
+      _syncTimer();
+    }
+  }
+
+  void _syncTimer() {
+    _timer?.cancel();
+    if (widget.isPlaying) {
+      _timer = Timer.periodic(const Duration(milliseconds: 170), (_) {
+        if (!mounted) return;
+        setState(() {
+          _bars = List.generate(5, (_) => 0.25 + _rng.nextDouble() * 0.75);
+        });
+      });
+    } else {
+      setState(() {
+        _bars = [0.25, 0.45, 0.65, 0.45, 0.25];
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 22,
+      height: 20,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: _bars.map((factor) {
+          return AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeInOut,
+            width: 2.6,
+            height: 20 * factor,
+            decoration: BoxDecoration(
+              color: widget.color,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          );
+        }).toList(),
+      ),
     );
   }
 }
@@ -102,6 +184,9 @@ class _MainScreenState extends State<MainScreen> {
   List<CloudTrack> _tracks = [];
   bool _loadingTracks = false;
   int _currentTrackIndex = -1;
+  SearchItem? _previewItem;
+  String? _loadingPreviewId;
+
   bool _isPlaying = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
@@ -130,7 +215,11 @@ class _MainScreenState extends State<MainScreen> {
         _isPlaying = state.playing;
       });
       if (state.processingState == ProcessingState.completed) {
-        _playNext();
+        if (_previewItem != null) {
+          setState(() => _isPlaying = false);
+        } else {
+          _playNext();
+        }
       }
     });
     _player.positionStream.listen((pos) {
@@ -215,7 +304,10 @@ class _MainScreenState extends State<MainScreen> {
 
   Future<void> _playIndex(int index) async {
     if (index < 0 || index >= _tracks.length) return;
-    setState(() => _currentTrackIndex = index);
+    setState(() {
+      _previewItem = null;
+      _currentTrackIndex = index;
+    });
     try {
       final track = _tracks[index];
       final source = LockCachingAudioSource(Uri.parse(track.audioUrl));
@@ -226,7 +318,48 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
+  Future<void> _previewSearchItem(SearchItem item) async {
+    if (_previewItem?.videoId == item.videoId) {
+      if (_isPlaying) {
+        await _player.pause();
+      } else {
+        await _player.play();
+      }
+      return;
+    }
+
+    setState(() {
+      _loadingPreviewId = item.videoId;
+      _currentTrackIndex = -1;
+      _previewItem = item;
+    });
+
+    try {
+      final previewUrl =
+          '$_backendUrl/preview?webpage_url=${Uri.encodeQueryComponent(item.webpageUrl)}';
+      await _player.setUrl(previewUrl);
+      await _player.play();
+    } catch (e) {
+      _showSnack('Не удалось включить предпросмотр: $e', isError: true);
+      if (mounted) {
+        setState(() => _previewItem = null);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _loadingPreviewId = null);
+      }
+    }
+  }
+
   Future<void> _togglePlay() async {
+    if (_previewItem != null) {
+      if (_isPlaying) {
+        await _player.pause();
+      } else {
+        await _player.play();
+      }
+      return;
+    }
     if (_tracks.isEmpty) return;
     if (_currentTrackIndex == -1) {
       await _playIndex(0);
@@ -240,13 +373,13 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   Future<void> _playNext() async {
-    if (_tracks.isEmpty) return;
+    if (_previewItem != null || _tracks.isEmpty) return;
     final next = (_currentTrackIndex + 1) % _tracks.length;
     await _playIndex(next);
   }
 
   Future<void> _playPrev() async {
-    if (_tracks.isEmpty) return;
+    if (_previewItem != null || _tracks.isEmpty) return;
     final prev = (_currentTrackIndex - 1 + _tracks.length) % _tracks.length;
     await _playIndex(prev);
   }
@@ -411,7 +544,7 @@ class _MainScreenState extends State<MainScreen> {
           else
             ...List.generate(_tracks.length, (i) {
               final t = _tracks[i];
-              final isCurrent = i == _currentTrackIndex;
+              final isCurrent = _previewItem == null && i == _currentTrackIndex;
               return Container(
                 margin: const EdgeInsets.only(bottom: 10),
                 decoration: BoxDecoration(
@@ -430,9 +563,10 @@ class _MainScreenState extends State<MainScreen> {
                       color: const Color(0xFF21262D),
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    child: Icon(
-                      isCurrent && _isPlaying ? Icons.graphic_eq : Icons.music_note,
-                      color: isCurrent ? const Color(0xFF1ED760) : Colors.white70,
+                    child: Center(
+                      child: isCurrent
+                          ? PlayingEqualizer(isPlaying: _isPlaying)
+                          : const Icon(Icons.music_note, color: Colors.white70),
                     ),
                   ),
                   title: Text(
@@ -513,7 +647,7 @@ class _MainScreenState extends State<MainScreen> {
                 : _searchResults.isEmpty
                     ? const Center(
                         child: Text(
-                          'Найдите любимую песню и сохраните её\nв Supabase в формате Opus 64 кбит/с',
+                          'Найдите песню, послушайте её предпросмотр\nи сохраните в Supabase в формате Opus 64 кбит/с',
                           textAlign: TextAlign.center,
                           style: TextStyle(color: Colors.white54),
                         ),
@@ -525,16 +659,52 @@ class _MainScreenState extends State<MainScreen> {
                           final item = _searchResults[i];
                           final isAdding = _addingIds.contains(item.videoId);
                           final inCloud = _isTrackInCloud(item);
+                          final isPreviewing = _previewItem?.videoId == item.videoId;
+                          final isLoadingPreview = _loadingPreviewId == item.videoId;
 
                           return Container(
                             margin: const EdgeInsets.only(bottom: 10),
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF161B22),
+                              color: isPreviewing ? const Color(0xFF1B2B22) : const Color(0xFF161B22),
                               borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: isPreviewing ? const Color(0xFF1ED760) : Colors.transparent,
+                              ),
                             ),
                             child: Row(
                               children: [
+                                InkWell(
+                                  onTap: isLoadingPreview ? null : () => _previewSearchItem(item),
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Container(
+                                    width: 42,
+                                    height: 42,
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF21262D),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Center(
+                                      child: isLoadingPreview
+                                          ? const SizedBox(
+                                              width: 18,
+                                              height: 18,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: Color(0xFF1ED760),
+                                              ),
+                                            )
+                                          : isPreviewing
+                                              ? PlayingEqualizer(isPlaying: _isPlaying)
+                                              : const Icon(
+                                                  Icons.play_arrow_rounded,
+                                                  color: Color(0xFF1ED760),
+                                                  size: 26,
+                                                ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -543,9 +713,10 @@ class _MainScreenState extends State<MainScreen> {
                                         item.title,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontWeight: FontWeight.w600,
                                           fontSize: 15,
+                                          color: isPreviewing ? const Color(0xFF1ED760) : Colors.white,
                                         ),
                                       ),
                                       const SizedBox(height: 4),
@@ -558,17 +729,17 @@ class _MainScreenState extends State<MainScreen> {
                                     ],
                                   ),
                                 ),
-                                const SizedBox(width: 10),
+                                const SizedBox(width: 8),
                                 if (inCloud)
                                   Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                                     decoration: BoxDecoration(
                                       color: const Color(0xFF1B2B22),
                                       borderRadius: BorderRadius.circular(20),
                                     ),
                                     child: const Row(
                                       children: [
-                                        Icon(Icons.check, size: 16, color: Color(0xFF1ED760)),
+                                        Icon(Icons.check, size: 15, color: Color(0xFF1ED760)),
                                         SizedBox(width: 4),
                                         Text(
                                           'В облаке',
@@ -587,6 +758,7 @@ class _MainScreenState extends State<MainScreen> {
                                     style: ElevatedButton.styleFrom(
                                       backgroundColor: const Color(0xFF21262D),
                                       foregroundColor: const Color(0xFF1ED760),
+                                      padding: const EdgeInsets.symmetric(horizontal: 14),
                                       shape: RoundedRectangleBorder(
                                         borderRadius: BorderRadius.circular(20),
                                       ),
@@ -656,10 +828,16 @@ class _MainScreenState extends State<MainScreen> {
                 subtitle: Text('Треков: ${list.length}', style: const TextStyle(color: Colors.white54, fontSize: 12)),
                 children: list.map((t) {
                   final idx = _tracks.indexOf(t);
+                  final isCurrent = _previewItem == null && idx == _currentTrackIndex;
                   return ListTile(
                     onTap: () => _playIndex(idx),
-                    leading: const Icon(Icons.play_circle_outline, color: Color(0xFF1ED760)),
-                    title: Text(t.title),
+                    leading: isCurrent
+                        ? PlayingEqualizer(isPlaying: _isPlaying)
+                        : const Icon(Icons.play_circle_outline, color: Color(0xFF1ED760)),
+                    title: Text(
+                      t.title,
+                      style: TextStyle(color: isCurrent ? const Color(0xFF1ED760) : Colors.white),
+                    ),
                     trailing: Text(_formatSec(t.durationSec), style: const TextStyle(color: Colors.white54)),
                   );
                 }).toList(),
@@ -773,10 +951,16 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   Widget _buildMiniPlayer() {
-    if (_currentTrackIndex < 0 || _currentTrackIndex >= _tracks.length) {
+    final isPreview = _previewItem != null;
+    if (!isPreview && (_currentTrackIndex < 0 || _currentTrackIndex >= _tracks.length)) {
       return const SizedBox.shrink();
     }
-    final track = _tracks[_currentTrackIndex];
+
+    final title = isPreview ? _previewItem!.title : _tracks[_currentTrackIndex].title;
+    final artist = isPreview
+        ? 'Предпросмотр • ${_previewItem!.artist}'
+        : _tracks[_currentTrackIndex].artist;
+
     final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds.toDouble() : 1.0;
     final curMs = _position.inMilliseconds.clamp(0, _duration.inMilliseconds).toDouble();
 
@@ -786,7 +970,7 @@ class _MainScreenState extends State<MainScreen> {
       decoration: BoxDecoration(
         color: const Color(0xFF1C232D),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white12),
+        border: Border.all(color: isPreview ? const Color(0xFF1ED760).withOpacity(0.5) : Colors.white12),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -798,13 +982,13 @@ class _MainScreenState extends State<MainScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      track.title,
+                      title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                     ),
                     Text(
-                      '${track.artist}  •  ${_formatDur(_position)} / ${_formatDur(_duration)}',
+                      '$artist  •  ${_formatDur(_position)} / ${_formatDur(_duration)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(color: Colors.white60, fontSize: 11),
@@ -812,10 +996,11 @@ class _MainScreenState extends State<MainScreen> {
                   ],
                 ),
               ),
-              IconButton(
-                icon: const Icon(Icons.skip_previous_rounded),
-                onPressed: _playPrev,
-              ),
+              if (!isPreview)
+                IconButton(
+                  icon: const Icon(Icons.skip_previous_rounded),
+                  onPressed: _playPrev,
+                ),
               IconButton(
                 icon: Icon(
                   _isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
@@ -824,10 +1009,11 @@ class _MainScreenState extends State<MainScreen> {
                 ),
                 onPressed: _togglePlay,
               ),
-              IconButton(
-                icon: const Icon(Icons.skip_next_rounded),
-                onPressed: _playNext,
-              ),
+              if (!isPreview)
+                IconButton(
+                  icon: const Icon(Icons.skip_next_rounded),
+                  onPressed: _playNext,
+                ),
             ],
           ),
           SizedBox(
