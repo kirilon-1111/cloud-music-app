@@ -201,16 +201,37 @@ def add_track_to_cloud(req: AddTrackRequest):
         shutil.rmtree(temp_dir, ignore_errors=True)
 from fastapi.responses import RedirectResponse
 
+import subprocess
+from fastapi.responses import StreamingResponse
+
 @app.get("/preview")
 def preview_track(webpage_url: str):
     ydl_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(webpage_url, download=False)
         audio_url = info.get("url")
+        http_headers = info.get("http_headers", {})
         if not audio_url:
             raise HTTPException(status_code=404, detail="Не удалось получить поток")
-        return RedirectResponse(url=audio_url)
+
+    def iter_audio():
+        cmd = ["ffmpeg", "-loglevel", "error"]
+        if http_headers:
+            headers_str = "".join(f"{k}: {v}\r\n" for k, v in http_headers.items())
+            cmd.extend(["-headers", headers_str])
+        cmd.extend(["-i", audio_url, "-f", "mp3", "-b:a", "96k", "pipe:1"])
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        try:
+            while True:
+                chunk = proc.stdout.read(32768)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            proc.kill()
+
+    return StreamingResponse(iter_audio(), media_type="audio/mpeg")
