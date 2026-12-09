@@ -125,16 +125,36 @@ def add_track_to_cloud(req: AddTrackRequest):
         raw_audio_template = os.path.join(temp_dir, "source.%(ext)s")
         opus_output_path = os.path.join(temp_dir, "compressed.opus")
 
-        ydl_opts = {
+        # 1. Пробуем скачать с YouTube (tv / mweb клиенты)
+        yt_opts = {
             "format": "bestaudio/best",
             "outtmpl": raw_audio_template,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
+            "extractor_args": {"youtube": {"player_client": ["tv", "mweb"]}},
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([req.webpage_url])
+        downloaded_ok = False
+        try:
+            with yt_dlp.YoutubeDL(yt_opts) as ydl:
+                ydl.download([req.webpage_url])
+            downloaded_ok = any(f.startswith("source.") for f in os.listdir(temp_dir))
+        except Exception:
+            downloaded_ok = False
+
+        # 2. Если YouTube заблокировал IP дата-центра — скачиваем с SoundCloud
+        if not downloaded_ok:
+            search_query = f"{req.artist} {req.title}".strip()
+            sc_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": raw_audio_template,
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "default_search": "scsearch1",
+            }
+            with yt_dlp.YoutubeDL(sc_opts) as ydl:
+                ydl.download([f"scsearch1:{search_query}"])
 
         downloaded_files = [
             os.path.join(temp_dir, f)
@@ -142,7 +162,7 @@ def add_track_to_cloud(req: AddTrackRequest):
             if f.startswith("source.")
         ]
         if not downloaded_files:
-            raise HTTPException(status_code=500, detail="Не удалось скачать аудиодорожку с YouTube")
+            raise HTTPException(status_code=500, detail="Не удалось скачать аудиодорожку ни с YouTube, ни со SoundCloud")
         source_file = downloaded_files[0]
 
         ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
