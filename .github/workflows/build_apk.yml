@@ -29,6 +29,7 @@ jobs:
         working-directory: flutter_app
         run: |
           flutter create . --platforms=android --project-name cloud_music_player
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' android/app/src/main/AndroidManifest.xml
           flutter pub get
           flutter build apk --release --split-per-abi
 
