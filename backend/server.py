@@ -199,3 +199,18 @@ def add_track_to_cloud(req: AddTrackRequest):
         raise HTTPException(status_code=500, detail=f"Сбой сервера: {str(e)}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+from fastapi.responses import RedirectResponse
+
+@app.get("/preview")
+def preview_track(webpage_url: str):
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(webpage_url, download=False)
+        audio_url = info.get("url")
+        if not audio_url:
+            raise HTTPException(status_code=404, detail="Не удалось получить поток")
+        return RedirectResponse(url=audio_url)
