@@ -25,9 +25,10 @@ jobs:
           flutter-version: '3.27.1'
           channel: 'stable'
 
-      - name: Get dependencies and build APK
+      - name: Generate Android files and build APK
         working-directory: flutter_app
         run: |
+          flutter create . --platforms=android --project-name cloud_music_player
           flutter pub get
           flutter build apk --release --split-per-abi
 
