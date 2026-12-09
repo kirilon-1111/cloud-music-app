@@ -217,7 +217,9 @@ class _MainScreenState extends State<MainScreen> {
     if (index < 0 || index >= _tracks.length) return;
     setState(() => _currentTrackIndex = index);
     try {
-      await _player.setUrl(_tracks[index].audioUrl);
+      final track = _tracks[index];
+      final source = LockCachingAudioSource(Uri.parse(track.audioUrl));
+      await _player.setAudioSource(source);
       await _player.play();
     } catch (e) {
       _showSnack('Ошибка воспроизведения: $e', isError: true);
