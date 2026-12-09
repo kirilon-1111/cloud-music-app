@@ -24,63 +24,16 @@ jobs:
         with:
           flutter-version: '3.27.1'
           channel: 'stable'
-          cache: true
 
-      - name: Generate Android platform files & configure Manifest
-        working-directory: flutter_app
-        run: |
-          flutter create . --platforms=android --org com.personal.cloudmusic
-          python3 -c '
-          path = "android/app/src/main/AndroidManifest.xml"
-          with open(path, "r") as f:
-              content = f.read()
-
-          perms = """
-              <uses-permission android:name="android.permission.INTERNET"/>
-              <uses-permission android:name="android.permission.WAKE_LOCK"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
-          """
-          content = content.replace("<application", perms + "\n    <application")
-          content = content.replace("android:label=\"flutter_app\"", "android:label=\"Cloud Music\" android:usesCleartextTraffic=\"true\"")
-
-          service_block = """
-              <service android:name="com.ryanheise.audioservice.AudioService"
-                  android:foregroundServiceType="mediaPlayback"
-                  android:exported="true">
-                  <intent-filter>
-                      <action android:name="android.media.browse.MediaBrowserService" />
-                  </intent-filter>
-              </service>
-              <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver"
-                  android:exported="true">
-                  <intent-filter>
-                      <action android:name="android.intent.action.MEDIA_BUTTON" />
-                  </intent-filter>
-              </receiver>
-          """
-          content = content.replace("</application>", service_block + "\n    </application>")
-          content = content.replace(".MainActivity\"", "com.ryanheise.audioservice.AudioServiceActivity\"")
-
-          with open(path, "w") as f:
-              f.write(content)
-          '
-
-      - name: Install dependencies & generate Launcher Icon
+      - name: Get dependencies and build APK
         working-directory: flutter_app
         run: |
           flutter pub get
-          if [ -f "assets/icon.png" ]; then
-            dart run flutter_launcher_icons
-          fi
+          flutter build apk --release --split-per-abi
 
-      - name: Build Minimal Release APK (arm64-v8a)
-        working-directory: flutter_app
-        run: |
-          flutter build apk --release --split-per-abi --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info
-
-      - name: Upload APK Artifact
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: Cloud-Music-Release-APK
           path: flutter_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          if-no-files-found: error
