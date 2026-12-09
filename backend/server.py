@@ -7,6 +7,7 @@ import subprocess
 from typing import List, Optional
 
 import httpx
+import imageio_ffmpeg
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -31,6 +32,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 class SearchResult(BaseModel):
     video_id: str
     title: str
@@ -38,12 +40,14 @@ class SearchResult(BaseModel):
     duration_sec: int
     webpage_url: str
 
+
 class AddTrackRequest(BaseModel):
     video_id: str
     title: str
     artist: str
     duration_sec: int
     webpage_url: str
+
 
 def parse_title_and_artist(raw_title: str, uploader: Optional[str]) -> tuple[str, str]:
     cleaned = re.sub(r"\((Official.*?|Audio|Video|Lyrics?|HD|4K)\)", "", raw_title, flags=re.IGNORECASE)
@@ -54,9 +58,11 @@ def parse_title_and_artist(raw_title: str, uploader: Optional[str]) -> tuple[str
     fallback_artist = (uploader or "Неизвестный исполнитель").replace(" - Topic", "").strip()
     return cleaned, fallback_artist
 
+
 @app.get("/")
 def healthcheck():
     return {"status": "ok", "service": "cloud-music-opus-encoder"}
+
 
 @app.get("/search", response_model=List[SearchResult])
 def search_tracks(q: str, limit: int = 12):
@@ -95,33 +101,37 @@ def search_tracks(q: str, limit: int = 12):
         raise HTTPException(status_code=500, detail=f"Ошибка поиска: {str(e)}")
     return results
 
+
 @app.post("/add-track")
 def add_track_to_cloud(req: AddTrackRequest):
-    with httpx.Client(timeout=30.0) as client:
-        count_resp = client.get(
-            f"{SUPABASE_URL}/rest/v1/tracks?select=id",
-            headers={**HEADERS, "Prefer": "count=exact", "Range": "0-0"},
-        )
-        content_range = count_resp.headers.get("content-range", "0/0")
-        current_count = int(content_range.split("/")[-1]) if "/" in content_range and content_range.split("/")[-1].isdigit() else 0
-
-        if current_count >= MAX_TRACKS_LIMIT:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Достигнут лимит медиатеки ({MAX_TRACKS_LIMIT} песен). Удалите старые треки.",
-            )
-
     temp_dir = tempfile.mkdtemp(prefix="cloud_music_")
-    raw_audio_template = os.path.join(temp_dir, "source.%(ext)s")
-    opus_output_path = os.path.join(temp_dir, "compressed.opus")
-
     try:
+        with httpx.Client(timeout=30.0) as client:
+            count_resp = client.get(
+                f"{SUPABASE_URL}/rest/v1/tracks?select=id",
+                headers={**HEADERS, "Prefer": "count=exact", "Range": "0-0"},
+            )
+            if count_resp.status_code not in (200, 206):
+                raise HTTPException(status_code=500, detail=f"Ошибка БД ({count_resp.status_code}): {count_resp.text}")
+            content_range = count_resp.headers.get("content-range", "0/0")
+            current_count = int(content_range.split("/")[-1]) if "/" in content_range and content_range.split("/")[-1].isdigit() else 0
+
+            if current_count >= MAX_TRACKS_LIMIT:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Достигнут лимит медиатеки ({MAX_TRACKS_LIMIT} песен). Удалите старые треки.",
+                )
+
+        raw_audio_template = os.path.join(temp_dir, "source.%(ext)s")
+        opus_output_path = os.path.join(temp_dir, "compressed.opus")
+
         ydl_opts = {
             "format": "bestaudio/best",
             "outtmpl": raw_audio_template,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([req.webpage_url])
@@ -132,18 +142,20 @@ def add_track_to_cloud(req: AddTrackRequest):
             if f.startswith("source.")
         ]
         if not downloaded_files:
-            raise HTTPException(status_code=500, detail="Не удалось скачать аудиодорожку")
+            raise HTTPException(status_code=500, detail="Не удалось скачать аудиодорожку с YouTube")
         source_file = downloaded_files[0]
 
+        ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
         ffmpeg_cmd = [
-            "ffmpeg", "-y", "-i", source_file,
+            ffmpeg_bin, "-y", "-i", source_file,
             "-vn", "-c:a", "libopus", "-b:a", "64k",
             "-vbr", "on", "-compression_level", "10",
             "-application", "audio", opus_output_path,
         ]
         proc = subprocess.run(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if proc.returncode != 0 or not os.path.exists(opus_output_path):
-            raise HTTPException(status_code=500, detail="Ошибка сжатия аудио в формат Opus")
+            err_tail = proc.stderr.decode("utf-8", errors="ignore")[-200:]
+            raise HTTPException(status_code=500, detail=f"Ошибка ffmpeg: {err_tail}")
 
         storage_filename = f"{uuid.uuid4().hex}.opus"
         with open(opus_output_path, "rb") as f:
@@ -156,7 +168,7 @@ def add_track_to_cloud(req: AddTrackRequest):
                 content=audio_bytes,
             )
             if up_resp.status_code not in (200, 201):
-                raise HTTPException(status_code=500, detail=f"Ошибка загрузки в Storage: {up_resp.text}")
+                raise HTTPException(status_code=500, detail=f"Ошибка Storage ({up_resp.status_code}): {up_resp.text}")
 
             public_url = f"{SUPABASE_URL}/storage/v1/object/public/{BUCKET_NAME}/{storage_filename}"
             insert_data = {
@@ -172,7 +184,7 @@ def add_track_to_cloud(req: AddTrackRequest):
                 json=insert_data,
             )
             if db_resp.status_code not in (200, 201):
-                raise HTTPException(status_code=500, detail=f"Ошибка записи в БД: {db_resp.text}")
+                raise HTTPException(status_code=500, detail=f"Ошибка записи в БД ({db_resp.status_code}): {db_resp.text}")
 
             saved = db_resp.json()
             return {
@@ -180,5 +192,9 @@ def add_track_to_cloud(req: AddTrackRequest):
                 "track": saved[0] if isinstance(saved, list) and saved else insert_data,
                 "total_tracks": current_count + 1,
             }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Сбой сервера: {str(e)}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
