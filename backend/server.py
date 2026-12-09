@@ -6,18 +6,21 @@ import tempfile
 import subprocess
 from typing import List, Optional
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import yt_dlp
-from supabase import create_client, Client
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://sfykecfaynskpjaxcood.supabase.co")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://sfykecfaynskpjaxcood.supabase.co").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "sb_publishable_9mjKtk7or1jU_iLiW7Nj-g_bibg33pB")
 BUCKET_NAME = "music"
 MAX_TRACKS_LIMIT = 150
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+HEADERS = {
+    "apikey": SUPABASE_KEY,
+    "Authorization": f"Bearer {SUPABASE_KEY}",
+}
 
 app = FastAPI(title="Personal Cloud Music Backend")
 
@@ -94,13 +97,19 @@ def search_tracks(q: str, limit: int = 12):
 
 @app.post("/add-track")
 def add_track_to_cloud(req: AddTrackRequest):
-    count_resp = supabase.table("tracks").select("id", count="exact").execute()
-    current_count = count_resp.count or 0
-    if current_count >= MAX_TRACKS_LIMIT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Достигнут лимит медиатеки ({MAX_TRACKS_LIMIT} песен). Удалите старые треки.",
+    with httpx.Client(timeout=30.0) as client:
+        count_resp = client.get(
+            f"{SUPABASE_URL}/rest/v1/tracks?select=id",
+            headers={**HEADERS, "Prefer": "count=exact", "Range": "0-0"},
         )
+        content_range = count_resp.headers.get("content-range", "0/0")
+        current_count = int(content_range.split("/")[-1]) if "/" in content_range and content_range.split("/")[-1].isdigit() else 0
+
+        if current_count >= MAX_TRACKS_LIMIT:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Достигнут лимит медиатеки ({MAX_TRACKS_LIMIT} песен). Удалите старые треки.",
+            )
 
     temp_dir = tempfile.mkdtemp(prefix="cloud_music_")
     raw_audio_template = os.path.join(temp_dir, "source.%(ext)s")
@@ -140,25 +149,36 @@ def add_track_to_cloud(req: AddTrackRequest):
         with open(opus_output_path, "rb") as f:
             audio_bytes = f.read()
 
-        supabase.storage.from_(BUCKET_NAME).upload(
-            path=storage_filename,
-            file=audio_bytes,
-            file_options={"content-type": "audio/ogg"},
-        )
+        with httpx.Client(timeout=60.0) as client:
+            up_resp = client.post(
+                f"{SUPABASE_URL}/storage/v1/object/{BUCKET_NAME}/{storage_filename}",
+                headers={**HEADERS, "Content-Type": "audio/ogg"},
+                content=audio_bytes,
+            )
+            if up_resp.status_code not in (200, 201):
+                raise HTTPException(status_code=500, detail=f"Ошибка загрузки в Storage: {up_resp.text}")
 
-        public_url = supabase.storage.from_(BUCKET_NAME).get_public_url(storage_filename)
-        insert_data = {
-            "title": req.title.strip(),
-            "artist": req.artist.strip(),
-            "duration_sec": req.duration_sec,
-            "storage_path": storage_filename,
-            "audio_url": public_url,
-        }
-        db_resp = supabase.table("tracks").insert(insert_data).execute()
-        return {
-            "status": "success",
-            "track": db_resp.data[0] if db_resp.data else insert_data,
-            "total_tracks": current_count + 1,
-        }
+            public_url = f"{SUPABASE_URL}/storage/v1/object/public/{BUCKET_NAME}/{storage_filename}"
+            insert_data = {
+                "title": req.title.strip(),
+                "artist": req.artist.strip(),
+                "duration_sec": req.duration_sec,
+                "storage_path": storage_filename,
+                "audio_url": public_url,
+            }
+            db_resp = client.post(
+                f"{SUPABASE_URL}/rest/v1/tracks",
+                headers={**HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                json=insert_data,
+            )
+            if db_resp.status_code not in (200, 201):
+                raise HTTPException(status_code=500, detail=f"Ошибка записи в БД: {db_resp.text}")
+
+            saved = db_resp.json()
+            return {
+                "status": "success",
+                "track": saved[0] if isinstance(saved, list) and saved else insert_data,
+                "total_tracks": current_count + 1,
+            }
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
