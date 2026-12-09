@@ -1,0 +1,154 @@
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import '../models/track_model.dart';
+
+class SupabaseApiService extends ChangeNotifier {
+  // =====================================================================
+  // ВСТАВЬТЕ ВАШИ ДАННЫЕ SUPABASE СЮДА
+  // =====================================================================
+  static const String supabaseUrl = 'https://sfykecfaynskpjaxcood.supabase.co';
+  static const String supabaseAnonKey = 'sb_publishable_9mjKtk7or1jU_iLiW7Nj-g_bibg33pB';
+  static const String bucketName = 'music';
+  static const int maxTracksLimit = 150;
+  // =====================================================================
+
+  static const String _prefBackendUrlKey = 'backend_server_url';
+  String _backendUrl = 'http://192.168.1.100:8000';
+
+  List<TrackModel> _tracks = [];
+  bool _isLoadingTracks = false;
+
+  List<TrackModel> get tracks => _tracks;
+  bool get isLoadingTracks => _isLoadingTracks;
+  String get backendUrl => _backendUrl;
+  int get totalTracksCount => _tracks.length;
+
+  int get uniqueArtistsCount {
+    final artists = _tracks.map((t) => t.artist.trim().toLowerCase()).toSet();
+    return artists.length;
+  }
+
+  Map<String, List<TrackModel>> get tracksGroupedByArtist {
+    final Map<String, List<TrackModel>> grouped = {};
+    for (final track in _tracks) {
+      final key = track.artist.trim();
+      grouped.putIfAbsent(key, () => []).add(track);
+    }
+    final sortedKeys = grouped.keys.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return {for (var k in sortedKeys) k: grouped[k]!};
+  }
+
+  SupabaseClient get _client => Supabase.instance.client;
+
+  Future<void> init() async {
+    final prefs = await SharedPreferences.getInstance();
+    _backendUrl = prefs.getString(_prefBackendUrlKey) ?? _backendUrl;
+    await fetchTracks();
+  }
+
+  Future<void> updateBackendUrl(String newUrl) async {
+    var cleanUrl = newUrl.trim();
+    if (cleanUrl.endsWith('/')) {
+      cleanUrl = cleanUrl.substring(0, cleanUrl.length - 1);
+    }
+    _backendUrl = cleanUrl;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefBackendUrlKey, cleanUrl);
+    notifyListeners();
+  }
+
+  Future<void> fetchTracks() async {
+    _isLoadingTracks = true;
+    notifyListeners();
+    try {
+      final response = await _client
+          .from('tracks')
+          .select()
+          .order('created_at', ascending: false);
+
+      _tracks = (response as List)
+          .map((item) => TrackModel.fromJson(item as Map<String, dynamic>))
+          .toList();
+    } catch (e) {
+      debugPrint('Ошибка загрузки списка треков: $e');
+    } finally {
+      _isLoadingTracks = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteTrack(TrackModel track) async {
+    // 1. Удаляем файл из Supabase Storage
+    if (track.storagePath.isNotEmpty) {
+      await _client.storage.from(bucketName).remove([track.storagePath]);
+    }
+    // 2. Удаляем запись из таблицы tracks
+    await _client.from('tracks').delete().eq('id', track.id);
+
+    // 3. Обновляем локальное состояние списка
+    _tracks.removeWhere((t) => t.id == track.id);
+    notifyListeners();
+  }
+
+  Future<List<SearchTrackResult>> searchNetworkTracks(String query) async {
+    final uri = Uri.parse('$_backendUrl/search').replace(
+      queryParameters: {'q': query},
+    );
+
+    final response = await http.get(uri).timeout(const Duration(seconds: 25));
+
+    if (response.statusCode == 200) {
+      final List<dynamic> data = jsonDecode(utf8.decode(response.bodyBytes));
+      return data
+          .map((item) => SearchTrackResult.fromJson(item as Map<String, dynamic>))
+          .toList();
+    } else {
+      String msg = 'Ошибка сервера (${response.statusCode})';
+      try {
+        final err = jsonDecode(utf8.decode(response.bodyBytes));
+        if (err['detail'] != null) msg = err['detail'].toString();
+      } catch (_) {}
+      throw Exception(msg);
+    }
+  }
+
+  Future<TrackModel> addTrackToCloud(SearchTrackResult item) async {
+    if (_tracks.length >= maxTracksLimit) {
+      throw Exception('Достигнут лимит в $maxTracksLimit песен!');
+    }
+
+    final uri = Uri.parse('$_backendUrl/add_track');
+    final response = await http
+        .post(
+          uri,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'video_id': item.videoId,
+            'title': item.title,
+            'artist': item.artist,
+            'duration_sec': item.durationSec,
+            'webpage_url': item.webpageUrl,
+          }),
+        )
+        .timeout(const Duration(minutes: 2));
+
+    if (response.statusCode == 200) {
+      final body = jsonDecode(utf8.decode(response.bodyBytes));
+      final newTrack = TrackModel.fromJson(body['track']);
+      _tracks.insert(0, newTrack);
+      notifyListeners();
+      return newTrack;
+    } else {
+      String msg = 'Ошибка загрузки (${response.statusCode})';
+      try {
+        final err = jsonDecode(utf8.decode(response.bodyBytes));
+        if (err['detail'] != null) msg = err['detail'].toString();
+      } catch (_) {}
+      throw Exception(msg);
+    }
+  }
+}
