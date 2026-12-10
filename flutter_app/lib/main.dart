@@ -142,6 +142,15 @@ class CloudTrack {
       audioUrl: (json['audio_url'] ?? '').toString(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'artist': artist,
+        'duration_sec': durationSec,
+        'storage_path': storagePath,
+        'audio_url': audioUrl,
+      };
 }
 
 class SearchItem {
@@ -232,6 +241,14 @@ class _MainScreenState extends State<MainScreen> {
     });
   }
 
+  Future<void> _saveTrackListOnly(List<CloudTrack> list) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'cloud_track_list_json',
+      jsonEncode(list.map((e) => e.toJson()).toList()),
+    );
+  }
+
   Future<void> _initApp() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString('backend_url');
@@ -239,7 +256,18 @@ class _MainScreenState extends State<MainScreen> {
       _backendUrl = savedUrl.trim().replaceAll(RegExp(r'/$'), '');
     }
     _backendUrlController.text = _backendUrl;
-    await _fetchTracks();
+
+    final savedList = prefs.getString('cloud_track_list_json');
+    if (savedList != null && savedList.isNotEmpty) {
+      try {
+        final List decoded = jsonDecode(savedList);
+        setState(() {
+          _tracks = decoded.map((e) => CloudTrack.fromJson(e)).toList();
+        });
+      } catch (_) {}
+    }
+
+    await _fetchTracks(silentOnError: _tracks.isNotEmpty);
   }
 
   @override
@@ -282,21 +310,25 @@ class _MainScreenState extends State<MainScreen> {
         t.artist.trim().toLowerCase() == targetArtist);
   }
 
-  Future<void> _fetchTracks() async {
+  Future<void> _fetchTracks({bool silentOnError = false}) async {
     setState(() => _loadingTracks = true);
     try {
       final uri = Uri.parse('$kSupabaseUrl/rest/v1/tracks?select=*&order=created_at.desc');
-      final res = await http.get(uri, headers: _sbHeaders);
+      final res = await http.get(uri, headers: _sbHeaders).timeout(const Duration(seconds: 15));
       if (res.statusCode == 200) {
         final List data = jsonDecode(res.body);
+        final parsed = data.map((e) => CloudTrack.fromJson(e)).toList();
+        await _saveTrackListOnly(parsed);
         setState(() {
-          _tracks = data.map((e) => CloudTrack.fromJson(e)).toList();
+          _tracks = parsed;
         });
-      } else {
+      } else if (!silentOnError) {
         _showSnack('Ошибка загрузки медиатеки: ${res.statusCode}', isError: true);
       }
     } catch (e) {
-      _showSnack('Ошибка сети: $e', isError: true);
+      if (!silentOnError) {
+        _showSnack('Нет соединения с облаком', isError: true);
+      }
     } finally {
       if (mounted) setState(() => _loadingTracks = false);
     }
@@ -310,11 +342,10 @@ class _MainScreenState extends State<MainScreen> {
     });
     try {
       final track = _tracks[index];
-      final source = LockCachingAudioSource(Uri.parse(track.audioUrl));
-      await _player.setAudioSource(source);
+      await _player.setAudioSource(AudioSource.uri(Uri.parse(track.audioUrl)));
       await _player.play();
     } catch (e) {
-      _showSnack('Ошибка воспроизведения: $e', isError: true);
+      _showSnack('Нужен интернет для стриминга из облака: $e', isError: true);
     }
   }
 
@@ -404,7 +435,7 @@ class _MainScreenState extends State<MainScreen> {
           _currentTrackIndex = -1;
         }
         await _fetchTracks();
-        _showSnack('Удалено: ${track.title}');
+        _showSnack('Удалено из облака: ${track.title}');
       }
     } catch (e) {
       _showSnack('Ошибка удаления: $e', isError: true);
@@ -455,8 +486,8 @@ class _MainScreenState extends State<MainScreen> {
           .timeout(const Duration(seconds: 90));
 
       if (res.statusCode == 200) {
-        await _fetchTracks();
-        _showSnack('Сжато в Opus и добавлено: ${item.title}');
+        await _fetchTracks(silentOnError: true);
+        _showSnack('Сохранено в облако (Opus 64 кбит/с): ${item.title}');
       } else {
         String detail = res.body;
         try {
@@ -476,7 +507,7 @@ class _MainScreenState extends State<MainScreen> {
 
   Widget _buildTracksTab() {
     return RefreshIndicator(
-      onRefresh: _fetchTracks,
+      onRefresh: () => _fetchTracks(),
       color: const Color(0xFF1ED760),
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 20, 16, 120),
@@ -514,7 +545,7 @@ class _MainScreenState extends State<MainScreen> {
             ],
           ),
           const SizedBox(height: 20),
-          if (_loadingTracks)
+          if (_loadingTracks && _tracks.isEmpty)
             const Center(
               child: Padding(
                 padding: EdgeInsets.all(40),
@@ -534,7 +565,7 @@ class _MainScreenState extends State<MainScreen> {
                   ),
                   SizedBox(height: 8),
                   Text(
-                    'Перейдите во вкладку «Поиск», чтобы добавить треки',
+                    'Перейдите во вкладку «Поиск», чтобы добавить треки в облако',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: Colors.white54),
                   ),
@@ -647,7 +678,7 @@ class _MainScreenState extends State<MainScreen> {
                 : _searchResults.isEmpty
                     ? const Center(
                         child: Text(
-                          'Найдите песню, послушайте её предпросмотр\nи сохраните в Supabase в формате Opus 64 кбит/с',
+                          'Найдите песню, послушайте её предпросмотр\nи сохраните в облако в формате Opus 64 кбит/с',
                           textAlign: TextAlign.center,
                           style: TextStyle(color: Colors.white54),
                         ),
@@ -869,7 +900,7 @@ class _MainScreenState extends State<MainScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Облачная медиатека', style: TextStyle(color: Colors.white54)),
+              const Text('Облачная медиатека (без загрузки на телефон)', style: TextStyle(color: Colors.white54)),
               const SizedBox(height: 8),
               Text(
                 '${_tracks.length} / 150 песен',
