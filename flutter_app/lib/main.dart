@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const String kSupabaseUrl = 'https://sfykecfaynskpjaxcood.supabase.co';
 const String kSupabaseKey = 'sb_publishable_9mjKtk7or1jU_iLiW7Nj-g_bibg33pB';
 const String kDefaultBackendUrl = 'https://cloud-music-app.onrender.com';
+const int kMaxCacheBytes = 200 * 1024 * 1024; // 200 МБ потолок кэша
 
 void main() {
   runApp(const CloudMusicApp());
@@ -191,6 +194,10 @@ class _MainScreenState extends State<MainScreen> {
   final AudioPlayer _player = AudioPlayer();
 
   List<CloudTrack> _tracks = [];
+  final Set<String> _cachedTrackIds = {};
+  final Set<String> _cachingInProgress = {};
+  int _cacheSizeBytes = 0;
+
   bool _loadingTracks = false;
   int _currentTrackIndex = -1;
   SearchItem? _previewItem;
@@ -241,6 +248,123 @@ class _MainScreenState extends State<MainScreen> {
     });
   }
 
+  Future<Directory> _cacheDir() async {
+    final tmp = await getTemporaryDirectory();
+    final dir = Directory('${tmp.path}/cloud_audio_cache');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  Future<File> _cacheFileFor(String trackId) async {
+    final dir = await _cacheDir();
+    return File('${dir.path}/$trackId.ogg');
+  }
+
+  Future<void> _enforceCacheLimit() async {
+    final dir = await _cacheDir();
+    final entities = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.ogg')).toList();
+
+    int total = 0;
+    final List<MapEntry<File, FileStat>> stats = [];
+    for (final f in entities) {
+      final st = await f.stat();
+      total += st.size;
+      stats.add(MapEntry(f, st));
+    }
+
+    if (total > kMaxCacheBytes) {
+      stats.sort((a, b) => a.value.modified.compareTo(b.value.modified));
+      for (final entry in stats) {
+        if (total <= kMaxCacheBytes) break;
+        total -= entry.value.size;
+        try {
+          await entry.key.delete();
+        } catch (_) {}
+      }
+    }
+
+    await _scanCacheState();
+  }
+
+  Future<void> _scanCacheState() async {
+    final dir = await _cacheDir();
+    final entities = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.ogg')).toList();
+
+    int total = 0;
+    final Set<String> ids = {};
+    for (final f in entities) {
+      final len = await f.length();
+      if (len > 0) {
+        total += len;
+        final name = f.uri.pathSegments.last;
+        ids.add(name.replaceAll('.ogg', ''));
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _cacheSizeBytes = total;
+        _cachedTrackIds
+          ..clear()
+          ..addAll(ids);
+      });
+    }
+  }
+
+  Future<void> _clearAudioCache() async {
+    final dir = await _cacheDir();
+    if (await dir.exists()) {
+      for (final entity in dir.listSync()) {
+        try {
+          await entity.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    await _scanCacheState();
+    _showSnack('Кэш приложения очищен (0 МБ)');
+  }
+
+  Future<void> _cacheTrackSilently(CloudTrack track) async {
+    if (track.audioUrl.isEmpty || _cachingInProgress.contains(track.id)) return;
+    final target = await _cacheFileFor(track.id);
+    if (await target.exists() && await target.length() > 0) {
+      return;
+    }
+
+    _cachingInProgress.add(track.id);
+    try {
+      final res = await http
+          .get(
+            Uri.parse(track.audioUrl),
+            headers: const {'User-Agent': 'CloudMusicPlayer/1.0'},
+          )
+          .timeout(const Duration(seconds: 45));
+
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        final part = File('${target.path}.part');
+        await part.writeAsBytes(res.bodyBytes, flush: true);
+        if (await target.exists()) {
+          await target.delete();
+        }
+        await part.rename(target.path);
+        await _enforceCacheLimit();
+      }
+    } catch (_) {
+    } finally {
+      _cachingInProgress.remove(track.id);
+    }
+  }
+
+  Future<void> _syncAllTracksToCache() async {
+    for (final t in List<CloudTrack>.from(_tracks)) {
+      if (!_cachedTrackIds.contains(t.id)) {
+        await _cacheTrackSilently(t);
+      }
+    }
+  }
+
   Future<void> _saveTrackListOnly(List<CloudTrack> list) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
@@ -267,6 +391,7 @@ class _MainScreenState extends State<MainScreen> {
       } catch (_) {}
     }
 
+    await _scanCacheState();
     await _fetchTracks(silentOnError: _tracks.isNotEmpty);
   }
 
@@ -322,12 +447,14 @@ class _MainScreenState extends State<MainScreen> {
         setState(() {
           _tracks = parsed;
         });
+        await _scanCacheState();
+        unawaited(_syncAllTracksToCache());
       } else if (!silentOnError) {
         _showSnack('Ошибка загрузки медиатеки: ${res.statusCode}', isError: true);
       }
     } catch (e) {
       if (!silentOnError) {
-        _showSnack('Нет соединения с облаком', isError: true);
+        _showSnack('Офлайн-режим: загружен кэш медиатеки', isError: false);
       }
     } finally {
       if (mounted) setState(() => _loadingTracks = false);
@@ -342,10 +469,23 @@ class _MainScreenState extends State<MainScreen> {
     });
     try {
       final track = _tracks[index];
-      await _player.setAudioSource(AudioSource.uri(Uri.parse(track.audioUrl)));
+      final cachedFile = await _cacheFileFor(track.id);
+
+      if (await cachedFile.exists() && await cachedFile.length() > 0) {
+        await cachedFile.setLastModified(DateTime.now());
+        await _player.setFilePath(cachedFile.path);
+      } else {
+        await _player.setAudioSource(
+          AudioSource.uri(
+            Uri.parse(track.audioUrl),
+            headers: const {'User-Agent': 'CloudMusicPlayer/1.0'},
+          ),
+        );
+        unawaited(_cacheTrackSilently(track));
+      }
       await _player.play();
     } catch (e) {
-      _showSnack('Нужен интернет для стриминга из облака: $e', isError: true);
+      _showSnack('Трек ещё не закэширован — включите интернет один раз', isError: true);
     }
   }
 
@@ -417,6 +557,12 @@ class _MainScreenState extends State<MainScreen> {
 
   Future<void> _deleteTrack(CloudTrack track) async {
     try {
+      final cachedFile = await _cacheFileFor(track.id);
+      if (await cachedFile.exists()) {
+        await cachedFile.delete();
+      }
+      await _scanCacheState();
+
       if (track.storagePath.isNotEmpty) {
         await http.delete(
           Uri.parse('$kSupabaseUrl/storage/v1/object/music/${track.storagePath}'),
@@ -435,7 +581,7 @@ class _MainScreenState extends State<MainScreen> {
           _currentTrackIndex = -1;
         }
         await _fetchTracks();
-        _showSnack('Удалено из облака: ${track.title}');
+        _showSnack('Удалено из облака и кэша: ${track.title}');
       }
     } catch (e) {
       _showSnack('Ошибка удаления: $e', isError: true);
@@ -487,7 +633,7 @@ class _MainScreenState extends State<MainScreen> {
 
       if (res.statusCode == 200) {
         await _fetchTracks(silentOnError: true);
-        _showSnack('Сохранено в облако (Opus 64 кбит/с): ${item.title}');
+        _showSnack('Добавлено в облако и закэшировано: ${item.title}');
       } else {
         String detail = res.body;
         try {
@@ -524,7 +670,7 @@ class _MainScreenState extends State<MainScreen> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    '${_tracks.length} из 150 треков в облаке',
+                    '${_tracks.length} из 150 треков • ${_cachedTrackIds.length} в кэше',
                     style: const TextStyle(color: Color(0xFF1ED760), fontSize: 13),
                   ),
                 ],
@@ -576,6 +722,8 @@ class _MainScreenState extends State<MainScreen> {
             ...List.generate(_tracks.length, (i) {
               final t = _tracks[i];
               final isCurrent = _previewItem == null && i == _currentTrackIndex;
+              final isCached = _cachedTrackIds.contains(t.id);
+
               return Container(
                 margin: const EdgeInsets.only(bottom: 10),
                 decoration: BoxDecoration(
@@ -609,11 +757,21 @@ class _MainScreenState extends State<MainScreen> {
                       color: isCurrent ? const Color(0xFF1ED760) : Colors.white,
                     ),
                   ),
-                  subtitle: Text(
-                    '${t.artist}  •  ${_formatSec(t.durationSec)}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white54, fontSize: 12),
+                  subtitle: Row(
+                    children: [
+                      if (isCached) ...[
+                        const Icon(Icons.check_circle, size: 13, color: Color(0xFF1ED760)),
+                        const SizedBox(width: 4),
+                      ],
+                      Expanded(
+                        child: Text(
+                          '${t.artist}  •  ${_formatSec(t.durationSec)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white54, fontSize: 12),
+                        ),
+                      ),
+                    ],
                   ),
                   trailing: IconButton(
                     icon: const Icon(Icons.delete_outline, color: Colors.white54),
@@ -882,6 +1040,7 @@ class _MainScreenState extends State<MainScreen> {
   Widget _buildProfileTab() {
     final totalSec = _tracks.fold<int>(0, (sum, t) => sum + t.durationSec);
     final totalMin = (totalSec / 60).round();
+    final cacheMb = (_cacheSizeBytes / (1024 * 1024)).toStringAsFixed(1);
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 120),
@@ -900,7 +1059,7 @@ class _MainScreenState extends State<MainScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Облачная медиатека (без загрузки на телефон)', style: TextStyle(color: Colors.white54)),
+              const Text('Облачная медиатека', style: TextStyle(color: Colors.white54)),
               const SizedBox(height: 8),
               Text(
                 '${_tracks.length} / 150 песен',
@@ -922,8 +1081,24 @@ class _MainScreenState extends State<MainScreen> {
               ),
               const SizedBox(height: 12),
               Text(
-                'Общая длительность: ~$totalMin мин  •  Кодек: Opus 64 кбит/с',
+                'Длительность: ~$totalMin мин  •  Системный кэш: $cacheMb / 200 МБ',
                 style: const TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _cacheSizeBytes > 0 ? _clearAudioCache : null,
+                  icon: const Icon(Icons.cleaning_services_outlined, color: Color(0xFF1ED760)),
+                  label: Text(
+                    'Очистить кэш ($cacheMb МБ)',
+                    style: const TextStyle(color: Color(0xFF1ED760), fontWeight: FontWeight.w600),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: Color(0xFF1ED760)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
               ),
             ],
           ),
